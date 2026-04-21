@@ -1,6 +1,8 @@
-# Anonymous Catbrand Tree Pipeline
+# BONSAI Pipeline
 
-This subfolder contains a cleaned, minimal version of the catbrand-tree workflow:
+We thank the contribution of the MiniOneRec open-source project, on which our code repo is heavily based.
+
+This subfolder contains a cleaned, minimal version of the BONSAI workflow:
 
 1. Build item representations from `item_plain_text.txt`
 2. Run supervised fine-tuning
