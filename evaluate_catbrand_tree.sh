@@ -26,7 +26,11 @@ TEST_FILE="${TEST_FILE:-${RESOLVED_DATA_ROOT}/text_sft_keywords_text/${DATASET}/
 REP_FILE="${REP_FILE:-${RESOLVED_DATA_ROOT}/rec_datasets/${DATASET}/all_catbrand_keyword_sequences.txt}"
 NUM_SAMPLES="${NUM_SAMPLES:-1000}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
-NUM_BEAMS="${NUM_BEAMS:-10}"
+# Omit --num_beams to evaluate both widths independently.
+beam_args=()
+if [ -n "${NUM_BEAMS:-}" ]; then
+    beam_args=(--num_beams "${NUM_BEAMS}")
+fi
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"
 SEED="${SEED:-42}"
 
@@ -36,6 +40,6 @@ python evaluate_catbrand_tree_beam.py \
     --rep_file "${REP_FILE}" \
     --num_samples "${NUM_SAMPLES}" \
     --batch_size "${BATCH_SIZE}" \
-    --num_beams "${NUM_BEAMS}" \
+    "${beam_args[@]}" \
     --max_new_tokens "${MAX_NEW_TOKENS}" \
     --seed "${SEED}"

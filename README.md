@@ -69,6 +69,23 @@ Run evaluation:
 bash evaluate_catbrand_tree.sh <DATASET_NAME>
 ```
 
+### Evaluation protocol
+
+The default evaluator runs two independent constrained beam searches on the
+same test examples using the same checkpoint. Recall@5 and NDCG@5 use beam
+width 5. Recall@10 and NDCG@10 use beam width 10. Each search scores the
+first matching representation of the target item. The two rankings can differ
+because beam width affects pruning.
+
+**Correction:** The previous default evaluator computed both cutoffs from
+one width-10 ranking. To compare runs, record the code version and beam
+settings. The corrected evaluator does not change previously saved results.
+
+Set `NUM_BEAMS=5` or `NUM_BEAMS=10` (Python: `--num_beams 5` or
+`--num_beams 10`) to run only that cutoff. Leave it unset for all four
+metrics. The default sample limit is still 1,000 rows. Set `NUM_SAMPLES=0`
+to evaluate all eligible test examples.
+
 ## Notes
 
 - The build launcher maps supported datasets to the correct representation mode.

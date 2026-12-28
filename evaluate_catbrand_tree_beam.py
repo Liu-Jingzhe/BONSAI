@@ -3,13 +3,14 @@
 Evaluate catbrand-tree generation with constrained beam search.
 
 Metrics:
-  - Recall@K and NDCG@K (K in {5,10}) based on the beam rank of the first match.
+  - Run an independent beam search of width K for each cutoff (5 and 10).
+  - Score Recall@K and NDCG@K using the first match in that search.
 """
 
 import argparse
 import json
 import random
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -189,6 +190,43 @@ def _parse_completion(text: str) -> str:
     return lines[0]
 
 
+CUTOFFS = (5, 10)
+
+
+def _decode_batch(model, tokenizer, prompt_ids, prompt_mask, prefix_allowed_tokens_fn,
+                  base_model, max_new_tokens, width):
+    config = GenerationConfig(
+        max_new_tokens=max_new_tokens,
+        num_beams=width,
+        num_return_sequences=width,
+        length_penalty=0.0,
+        do_sample=False,
+        pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=tokenizer.eos_token_id,
+    )
+    # The processor counts decoding steps, so each search needs a fresh instance.
+    processor = ConstrainedLogitsProcessor(
+        prefix_allowed_tokens_fn=prefix_allowed_tokens_fn,
+        num_beams=width,
+        base_model=base_model,
+        eos_token_id=tokenizer.eos_token_id,
+    )
+    with torch.no_grad():
+        output_ids = model.generate(
+            prompt_ids,
+            attention_mask=prompt_mask,
+            generation_config=config,
+            logits_processor=LogitsProcessorList([processor]),
+        )
+
+    batch_size, prompt_len = prompt_ids.shape
+    if output_ids.shape[0] != batch_size * width:
+        raise ValueError(f"Expected {batch_size * width} sequences for beam width {width}")
+    decoded = tokenizer.batch_decode(output_ids[:, prompt_len:], skip_special_tokens=True)
+    predictions = [_parse_completion(_extract_text(text)) for text in decoded]
+    return [predictions[i:i + width] for i in range(0, len(predictions), width)]
+
+
 def evaluate(
     model_path: str,
     test_file: str,
@@ -198,13 +236,16 @@ def evaluate(
     end_index: int = -1,
     seed: int = 42,
     batch_size: int = 8,
-    num_beams: int = 10,
+    num_beams: Optional[int] = None,
     max_new_tokens: int = 128,
     base_model: str = "",
     dedup: bool = False,
     print_samples: int = 0,
     print_file: str = "",
 ) -> None:
+    if num_beams is not None and num_beams not in CUTOFFS:
+        raise ValueError(f"num_beams must be one of {CUTOFFS}")
+    widths = CUTOFFS if num_beams is None else (num_beams,)
     set_seed(seed)
     item2reps, item2chosen, all_reps = load_item_representations(rep_file, seed)
 
@@ -245,8 +286,8 @@ def evaluate(
         hash_number = get_hash(input_ids)
         return hash_dict.get(hash_number, [])
 
-    hit_at = {5: 0, 10: 0}
-    ndcg_at = {5: 0.0, 10: 0.0}
+    hit_at = dict.fromkeys(widths, 0)
+    ndcg_at = dict.fromkeys(widths, 0.0)
     sample_logs = []
 
     blocks = (n + batch_size - 1) // batch_size
@@ -260,79 +301,39 @@ def evaluate(
         prompt_ids = enc["input_ids"].to(device)
         prompt_mask = enc["attention_mask"].to(device)
 
-        generation_config = GenerationConfig(
-            max_new_tokens=max_new_tokens,
-            num_beams=num_beams,
-            num_return_sequences=num_beams,
-            length_penalty=0.0,
-            do_sample=False,
-            pad_token_id=tokenizer.pad_token_id,
-            eos_token_id=tokenizer.eos_token_id,
-        )
-
-        # Reset constrained processor each batch so internal step counter starts at 0.
-        logits_processor = LogitsProcessorList(
-            [
-                ConstrainedLogitsProcessor(
-                    prefix_allowed_tokens_fn=prefix_allowed_tokens_fn,
-                    num_beams=num_beams,
-                    base_model=base_model,
-                    eos_token_id=tokenizer.eos_token_id,
-                )
-            ]
-        )
-
-        with torch.no_grad():
-            output_ids = model.generate(
-                prompt_ids,
-                attention_mask=prompt_mask,
-                generation_config=generation_config,
-                logits_processor=logits_processor,
+        # A wider search can prune different paths, even with sampling disabled.
+        rankings = {
+            k: _decode_batch(
+                model, tokenizer, prompt_ids, prompt_mask, prefix_allowed_tokens_fn,
+                base_model, max_new_tokens, k,
             )
+            for k in widths
+        }
+        for b, target_id in enumerate(batch_targets):
+            target_reps = set(item2reps[target_id])
+            for k, groups in rankings.items():
+                for rank, pred in enumerate(groups[b], start=1):
+                    if pred in target_reps:
+                        hit_at[k] += 1
+                        ndcg_at[k] += 1.0 / np.log2(rank + 1)
+                        break
 
-        prompt_len = prompt_ids.shape[1]
-        decoded = []
-        for b in range(len(batch_prompts)):
-            for beam_idx in range(num_beams):
-                out_idx = b * num_beams + beam_idx
-                gen_ids = output_ids[out_idx, prompt_len:]
-                decoded.append(tokenizer.decode(gen_ids, skip_special_tokens=True))
-
-        for b in range(len(batch_prompts)):
-            group = decoded[b * num_beams : (b + 1) * num_beams]
-            target_reps = set(item2reps.get(batch_targets[b], []))
-            rank = None
-            for idx, completion in enumerate(group):
-                pred = _parse_completion(_extract_text(completion))
-                if pred in target_reps:
-                    rank = idx + 1
-                    break
-            if rank is not None:
-                if rank <= 5:
-                    hit_at[5] += 1
-                    ndcg_at[5] += 1.0 / np.log2(rank + 1)
-                if rank <= 10:
-                    hit_at[10] += 1
-                    ndcg_at[10] += 1.0 / np.log2(rank + 1)
-
-            if print_samples > 0 and len(sample_logs) < print_samples:
-                target_id = batch_targets[b]
-                target_reps_list = item2reps.get(target_id, [])
-                sample_lines = []
-                sample_lines.append("PROMPT:")
-                sample_lines.append(batch_prompts[b])
-                sample_lines.append(f"TARGET {target_id}: " + " | ".join(target_reps_list))
-                for idx, completion in enumerate(group):
-                    pred = _parse_completion(_extract_text(completion))
-                    sample_lines.append(f"BEAM {idx + 1}: {pred}")
+            if len(sample_logs) < print_samples:
+                sample_lines = [
+                    "PROMPT:", batch_prompts[b],
+                    f"TARGET {target_id}: " + " | ".join(item2reps[target_id]),
+                ]
+                for k, groups in rankings.items():
+                    sample_lines.append(f"BEAM WIDTH {k}:")
+                    for rank, pred in enumerate(groups[b], start=1):
+                        sample_lines.append(f"BEAM {rank}: {pred}")
                 sample_logs.append("\n".join(sample_lines))
 
-    total = n
-    print(f"samples: {total}")
-    print(f"Recall@5: {hit_at[5] / total:.6f}")
-    print(f"Recall@10: {hit_at[10] / total:.6f}")
-    print(f"NDCG@5: {ndcg_at[5] / total:.6f}")
-    print(f"NDCG@10: {ndcg_at[10] / total:.6f}")
+    print(f"samples: {n}")
+    for k in widths:
+        print(f"Recall@{k}: {hit_at[k] / n:.6f}")
+    for k in widths:
+        print(f"NDCG@{k}: {ndcg_at[k] / n:.6f}")
     if sample_logs:
         if print_file:
             with open(print_file, "w", encoding="utf-8") as f:
@@ -356,7 +357,10 @@ def main():
     ap.add_argument("--end_index", type=int, default=-1)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--batch_size", type=int, default=8)
-    ap.add_argument("--num_beams", type=int, default=10)
+    ap.add_argument(
+        "--num_beams", type=int, choices=CUTOFFS,
+        help="Run only this beam width and cutoff (default: run 5 and 10 independently).",
+    )
     ap.add_argument("--max_new_tokens", type=int, default=128)
     ap.add_argument("--base_model", default="")
     ap.add_argument("--dedup", action="store_true")
